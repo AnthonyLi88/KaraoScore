@@ -30,7 +30,7 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  (e: 'navigate', tab: 'home' | 'import' | 'library'): void
+  (e: 'navigate', tab: 'home' | 'import' | 'sing' | 'library'): void
 }>()
 
 // Track Readiness Computation
@@ -172,7 +172,7 @@ onUnmounted(() => {
           Continue singing "{{ songTitle }}" or import a new song from YouTube or local audio to split stems and practice.
         </p>
         <div class="hero-actions">
-          <button class="btn btn-primary btn-hero" @click="emit('navigate', 'import')">
+          <button class="btn btn-primary btn-hero" @click="emit('navigate', 'sing')">
             <PhMicrophone :size="15" weight="bold" />
             <span>Start singing</span>
           </button>
@@ -241,7 +241,7 @@ onUnmounted(() => {
       </div>
 
       <!-- Microphone Recording Action Card -->
-      <div class="panel action-card" @click="emit('navigate', 'import')">
+      <div class="panel action-card" @click="emit('navigate', 'sing')">
         <div class="action-icon mic">
           <PhMicrophone :size="20" weight="regular" />
         </div>

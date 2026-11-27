@@ -3,16 +3,18 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import {
   PhHouse,
   PhUploadSimple,
+  PhMicrophoneStage,
   PhBooks,
   PhFaders,
   PhKeyboard
 } from '@phosphor-icons/vue'
 import HomeView from './views/HomeView.vue'
 import ImportView from './views/ImportView.vue'
+import SingView from './views/SingView.vue'
 import SettingsModal, { type SettingsState } from './components/SettingsModal.vue'
 
 // Navigation state within HomeApp
-const currentNav = ref<'home' | 'import' | 'library'>('home')
+const currentNav = ref<'home' | 'import' | 'sing' | 'library'>('home')
 
 // Active Song Information
 const activeSongTitle = ref('Midnight City')
@@ -94,6 +96,9 @@ function handleGlobalKeydown(e: KeyboardEvent): void {
       currentNav.value = 'import'
     } else if (e.key === '3') {
       e.preventDefault()
+      currentNav.value = 'sing'
+    } else if (e.key === '4') {
+      e.preventDefault()
       currentNav.value = 'library'
     }
   }
@@ -148,6 +153,15 @@ onUnmounted(() => {
         >
           <PhUploadSimple :size="16" weight="regular" />
           <span>Import</span>
+        </button>
+        <button
+          class="nav-btn"
+          :class="{ active: currentNav === 'sing' }"
+          @click="currentNav = 'sing'"
+        >
+          <PhMicrophoneStage :size="16" weight="regular" />
+          <span>Sing</span>
+          <span v-if="isRecording" class="nav-live-dot"></span>
         </button>
         <button
           class="nav-btn"
@@ -210,6 +224,18 @@ onUnmounted(() => {
         v-model:audio-url-vocals="audioUrlVocals"
         v-model:audio-url-recording="audioUrlRecording"
         v-model:is-recording="isRecording"
+      />
+
+      <SingView
+        v-show="currentNav === 'sing'"
+        v-model:song-title="activeSongTitle"
+        v-model:song-artist="activeSongArtist"
+        v-model:audio-url-normal="audioUrlNormal"
+        v-model:audio-url-instrumental="audioUrlInstrumental"
+        v-model:audio-url-vocals="audioUrlVocals"
+        v-model:audio-url-recording="audioUrlRecording"
+        v-model:is-recording="isRecording"
+        @navigate="currentNav = $event"
       />
 
       <!-- Library View Placeholder -->
@@ -326,6 +352,15 @@ onUnmounted(() => {
   background: #1e202a;
   color: #fff;
   font-weight: 600;
+}
+
+.nav-live-dot {
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 8px #ef4444;
 }
 
 .active-set {
