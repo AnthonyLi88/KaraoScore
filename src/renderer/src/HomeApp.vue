@@ -224,6 +224,7 @@ onUnmounted(() => {
         v-model:audio-url-vocals="audioUrlVocals"
         v-model:audio-url-recording="audioUrlRecording"
         v-model:is-recording="isRecording"
+        @navigate="currentNav = $event"
       />
 
       <SingView
