@@ -1,10 +1,20 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
+import {
+  PhHouse,
+  PhUploadSimple,
+  PhMicrophoneStage,
+  PhBooks,
+  PhFaders,
+  PhKeyboard
+} from '@phosphor-icons/vue'
 import HomeView from './views/HomeView.vue'
 import ImportView from './views/ImportView.vue'
+import SingView from './views/SingView.vue'
+import SettingsModal, { type SettingsState } from './components/SettingsModal.vue'
 
 // Navigation state within HomeApp
-const currentNav = ref<'home' | 'import' | 'library'>('home')
+const currentNav = ref<'home' | 'import' | 'sing' | 'library'>('home')
 
 // Active Song Information
 const activeSongTitle = ref('Midnight City')
@@ -16,6 +26,101 @@ const audioUrlInstrumental = ref('')
 const audioUrlVocals = ref('')
 const audioUrlRecording = ref('')
 const isRecording = ref(false)
+
+// Settings Modal State
+const isSettingsOpen = ref(false)
+const settingsTab = ref<'audio' | 'shortcuts' | 'latency' | 'general'>('audio')
+const selectedDeviceName = ref('Scarlett Solo')
+const selectedSampleRate = ref('48 kHz')
+
+function getDeviceShortName(fullName: string): string {
+  if (fullName.includes('Scarlett Solo')) return 'Scarlett Solo'
+  if (fullName.includes('Microphone Array')) return 'Microphone Array'
+  if (fullName.includes('Blue Yeti')) return 'Blue Yeti'
+  if (fullName.includes('Default System')) return 'Default System Mic'
+  return fullName.replace(/\s*(USB|\(.*?\)).*/gi, '').trim() || fullName
+}
+
+function getSampleRateShortName(rateStr: string): string {
+  if (rateStr.includes('48,000')) return '48 kHz'
+  if (rateStr.includes('44,100')) return '44.1 kHz'
+  if (rateStr.includes('96,000')) return '96 kHz'
+  return '48 kHz'
+}
+
+function openSettings(tab: 'audio' | 'shortcuts' | 'latency' | 'general'): void {
+  settingsTab.value = tab
+  isSettingsOpen.value = true
+}
+
+function onSettingsSaved(newSettings: SettingsState): void {
+  if (newSettings.audioInput) {
+    selectedDeviceName.value = getDeviceShortName(newSettings.audioInput)
+  }
+  if (newSettings.sampleRate) {
+    selectedSampleRate.value = getSampleRateShortName(newSettings.sampleRate)
+  }
+}
+
+function handleGlobalKeydown(e: KeyboardEvent): void {
+  if (e.key === 'Escape') {
+    if (isSettingsOpen.value) {
+      isSettingsOpen.value = false
+      e.preventDefault()
+    }
+    return
+  }
+
+  const target = e.target as HTMLElement | null
+  const isInput =
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable)
+
+  if (isInput) return
+
+  if (e.ctrlKey || e.metaKey) {
+    if (e.key === ',') {
+      e.preventDefault()
+      openSettings('audio')
+    } else if (e.key === '/') {
+      e.preventDefault()
+      openSettings('shortcuts')
+    } else if (e.key === '1') {
+      e.preventDefault()
+      currentNav.value = 'home'
+    } else if (e.key === '2') {
+      e.preventDefault()
+      currentNav.value = 'import'
+    } else if (e.key === '3') {
+      e.preventDefault()
+      currentNav.value = 'sing'
+    } else if (e.key === '4') {
+      e.preventDefault()
+      currentNav.value = 'library'
+    }
+  }
+}
+
+onMounted(() => {
+  try {
+    const raw = localStorage.getItem('karaoscore_settings')
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (parsed.audioInput) selectedDeviceName.value = getDeviceShortName(parsed.audioInput)
+      if (parsed.sampleRate) selectedSampleRate.value = getSampleRateShortName(parsed.sampleRate)
+    }
+  } catch {
+    // ignore
+  }
+  window.addEventListener('keydown', handleGlobalKeydown)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown)
+})
 </script>
 
 <template>
@@ -38,9 +143,7 @@ const isRecording = ref(false)
           :class="{ active: currentNav === 'home' }"
           @click="currentNav = 'home'"
         >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9.5z" />
-          </svg>
+          <PhHouse :size="16" weight="regular" />
           <span>Home</span>
         </button>
         <button
@@ -48,22 +151,24 @@ const isRecording = ref(false)
           :class="{ active: currentNav === 'import' }"
           @click="currentNav = 'import'"
         >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="7 10 12 15 17 10" />
-            <line x1="12" y1="15" x2="12" y2="3" />
-          </svg>
+          <PhUploadSimple :size="16" weight="regular" />
           <span>Import</span>
+        </button>
+        <button
+          class="nav-btn"
+          :class="{ active: currentNav === 'sing' }"
+          @click="currentNav = 'sing'"
+        >
+          <PhMicrophoneStage :size="16" weight="regular" />
+          <span>Sing</span>
+          <span v-if="isRecording" class="nav-live-dot"></span>
         </button>
         <button
           class="nav-btn"
           :class="{ active: currentNav === 'library' }"
           @click="currentNav = 'library'"
         >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-          </svg>
+          <PhBooks :size="16" weight="regular" />
           <span>Library</span>
         </button>
       </nav>
@@ -82,26 +187,17 @@ const isRecording = ref(false)
 
       <!-- Sidebar Footer -->
       <div class="sidebar-footer">
-        <button class="footer-btn">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" />
-            <line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" />
-            <line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" />
-            <line x1="1" y1="14" x2="7" y2="14" /><line x1="9" y1="8" x2="15" y2="8" />
-            <line x1="17" y1="16" x2="23" y2="16" />
-          </svg>
+        <button class="footer-btn" @click="openSettings('audio')">
+          <PhFaders :size="14" weight="regular" />
           <span>Audio settings</span>
         </button>
-        <button class="footer-btn">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="2" y="4" width="20" height="16" rx="2" />
-            <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10" />
-          </svg>
+        <button class="footer-btn" @click="openSettings('shortcuts')">
+          <PhKeyboard :size="14" weight="regular" />
           <span>Shortcuts</span>
         </button>
         <div class="device-pill">
           <span class="pulse-dot"></span>
-          <span>Scarlett Solo &bull; 48 kHz</span>
+          <span>{{ selectedDeviceName }} • {{ selectedSampleRate }}</span>
         </div>
       </div>
     </aside>
@@ -128,6 +224,19 @@ const isRecording = ref(false)
         v-model:audio-url-vocals="audioUrlVocals"
         v-model:audio-url-recording="audioUrlRecording"
         v-model:is-recording="isRecording"
+        @navigate="currentNav = $event"
+      />
+
+      <SingView
+        v-show="currentNav === 'sing'"
+        v-model:song-title="activeSongTitle"
+        v-model:song-artist="activeSongArtist"
+        v-model:audio-url-normal="audioUrlNormal"
+        v-model:audio-url-instrumental="audioUrlInstrumental"
+        v-model:audio-url-vocals="audioUrlVocals"
+        v-model:audio-url-recording="audioUrlRecording"
+        v-model:is-recording="isRecording"
+        @navigate="currentNav = $event"
       />
 
       <!-- Library View Placeholder -->
@@ -140,10 +249,7 @@ const isRecording = ref(false)
         </header>
         <div class="panel placeholder-panel">
           <div class="placeholder-icon">
-            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#ea580c" stroke-width="2">
-              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-            </svg>
+            <PhBooks :size="36" weight="regular" />
           </div>
           <h3>Song Library</h3>
           <p>Your library contains your imported tracks. Import a new song or return to Home to start singing.</p>
@@ -151,6 +257,13 @@ const isRecording = ref(false)
         </div>
       </div>
     </main>
+
+    <!-- Settings & Shortcuts Modal -->
+    <SettingsModal
+      v-model:is-open="isSettingsOpen"
+      :initial-tab="settingsTab"
+      @save="onSettingsSaved"
+    />
   </div>
 </template>
 
@@ -240,6 +353,15 @@ const isRecording = ref(false)
   background: #1e202a;
   color: #fff;
   font-weight: 600;
+}
+
+.nav-live-dot {
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 8px #ef4444;
 }
 
 .active-set {
@@ -356,6 +478,7 @@ const isRecording = ref(false)
   align-items: center;
   justify-content: center;
   margin-bottom: 4px;
+  color: #ea580c;
 }
 
 .placeholder-panel h3 {
