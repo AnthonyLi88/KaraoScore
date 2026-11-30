@@ -4,6 +4,7 @@ import { electronApp, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import ytDlp from 'yt-dlp-exec'
 import ffmpegStatic from 'ffmpeg-static'
+import { registerTestAssetIpc } from './testAssets'
 
 function createWindow(): void {
   // Create the browser window.
@@ -44,28 +45,33 @@ app.whenReady().then(() => {
   // Set app user model id for windows
   electronApp.setAppUserModelId('com.karaoscore')
 
+  // Register Test Assets IPC Handlers
+  registerTestAssetIpc()
+
   // Audio Downloader IPC
   ipcMain.handle('download-audio', async (_, url: string, type: string = 'track') => {
     try {
       // Unify the output filename so vocal isolation can always find it regardless of source
-      const outputPath = join(app.getPath('userData'), `track_${type}.mp3`);
+      const fs = require('fs');
+      const userDataDir = app.getPath('userData');
+      const outputPath = join(userDataDir, `track_${type}.mp3`);
+      const outputTemplate = join(userDataDir, `track_${type}.%(ext)s`);
+      await fs.promises.rm(outputPath, { force: true });
       console.log(`Downloading ${type} audio from ${url}...`);
-      
+
       await ytDlp(url, {
         extractAudio: true,
         audioFormat: 'mp3',
-        output: outputPath,
+        output: outputTemplate,
         ffmpegLocation: ffmpegStatic || undefined,
         noCheckCertificate: true,
         noWarnings: true,
         preferFreeFormats: true,
-        addHeader: ['referer:youtube.com', 'user-agent:Mozilla/5.0'] as any,
-        noOverwrites: false
+        noPlaylist: true
       });
 
       console.log('Download complete! Reading file to base64...');
-      
-      const fs = require('fs');
+
       const buffer = await fs.promises.readFile(outputPath);
       const base64Audio = buffer.toString('base64');
       const dataUri = `data:audio/mp3;base64,${base64Audio}`;

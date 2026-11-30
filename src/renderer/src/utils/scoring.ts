@@ -14,22 +14,56 @@ export interface ScoreResult {
 }
 
 /**
+ * Computes frame RMS values across the mono signal and derives a track-relative
+ * silence floor so quiet mics and loud mastered tracks are scored consistently.
+ */
+function computeAdaptiveMinRms(
+  mono: Float32Array,
+  hopSize: number,
+  windowSize: number,
+  totalFrames: number
+): number {
+  const activeRms: number[] = []
+  for (let i = 0; i < totalFrames; i++) {
+    const start = i * hopSize
+    let sumSq = 0
+    for (let j = 0; j < windowSize; j++) {
+      const s = mono[start + j]
+      sumSq += s * s
+    }
+    const rms = Math.sqrt(sumSq / windowSize)
+    if (rms > 0.0002) {
+      activeRms.push(rms)
+    }
+  }
+
+  if (activeRms.length === 0) return 0.0004
+
+  activeRms.sort((a, b) => a - b)
+  const p90Idx = Math.min(activeRms.length - 1, Math.floor(activeRms.length * 0.9))
+  const refRms = activeRms[p90Idx]
+
+  // Keep frames down to ~22 dB below the track's typical voiced level
+  return Math.min(0.012, Math.max(0.0004, refRms * 0.08))
+}
+
+/**
  * Detects fundamental frequency using Normalized Autocorrelation with parabolic interpolation.
  */
-function detectPitch(buffer: Float32Array, sampleRate: number): number | null {
+function detectPitch(buffer: Float32Array, sampleRate: number, minRms: number): number | null {
   const minFreq = 70 // C2
   const maxFreq = 900 // ~A5
   const minLag = Math.floor(sampleRate / maxFreq)
   const maxLag = Math.floor(sampleRate / minFreq)
   const W = buffer.length
 
-  // Energy check (RMS) to filter out breath, background hum and silence
+  // Energy check (RMS) relative to track level to filter out silence
   let sumSq = 0
   for (let i = 0; i < W; i++) {
     sumSq += buffer[i] * buffer[i]
   }
   const rms = Math.sqrt(sumSq / W)
-  if (rms < 0.012) return null
+  if (rms < minRms) return null
 
   let bestLag = -1
   let maxCorr = -1
@@ -51,7 +85,7 @@ function detectPitch(buffer: Float32Array, sampleRate: number): number | null {
   }
 
   // Threshold for periodicity
-  if (maxCorr > 0.45 && bestLag > minLag && bestLag < maxLag) {
+  if (maxCorr > 0.38 && bestLag > minLag && bestLag < maxLag) {
     const alpha = corrs[bestLag - 1]
     const beta = corrs[bestLag]
     const gamma = corrs[bestLag + 1]
@@ -92,6 +126,7 @@ function extractPitchTrack(audioBuffer: AudioBuffer, hopSeconds = 0.03): (number
   const hopSize = Math.floor(sampleRate * hopSeconds)
   const windowSize = 2048
   const totalFrames = Math.floor((length - windowSize) / hopSize)
+  const minRms = computeAdaptiveMinRms(mono, hopSize, windowSize, totalFrames)
   const pitchTrack: (number | null)[] = []
   const frameBuf = new Float32Array(windowSize)
 
@@ -100,11 +135,20 @@ function extractPitchTrack(audioBuffer: AudioBuffer, hopSeconds = 0.03): (number
     for (let j = 0; j < windowSize; j++) {
       frameBuf[j] = mono[start + j]
     }
-    const freq = detectPitch(frameBuf, sampleRate)
+    const freq = detectPitch(frameBuf, sampleRate, minRms)
     pitchTrack.push(freq ? freqToMidi(freq) : null)
   }
 
   return pitchTrack
+}
+
+/**
+ * Computes octave-invariant pitch distance in semitones (0 to 6).
+ */
+function octaveInvariantSemitoneDiff(a: number, b: number): number {
+  let diff = Math.abs(a - b) % 12
+  if (diff > 6) diff = 12 - diff
+  return diff
 }
 
 /**
@@ -113,7 +157,7 @@ function extractPitchTrack(audioBuffer: AudioBuffer, hopSeconds = 0.03): (number
 function findBestLatencyOffset(
   guidePitches: (number | null)[],
   userPitches: (number | null)[],
-  maxShift = 10 // ~300ms
+  maxShift = 20 // ~600ms
 ): number {
   let bestShift = 0
   let maxMatches = -1
@@ -125,10 +169,8 @@ function findBestLatencyOffset(
       if (uIdx < 0 || uIdx >= userPitches.length) continue
       const g = guidePitches[i]
       const u = userPitches[uIdx]
-      if (g !== null && u !== null) {
-        let diff = Math.abs(g - u) % 12
-        if (diff > 6) diff = 12 - diff
-        if (diff <= 1.5) matches++
+      if (g !== null && u !== null && octaveInvariantSemitoneDiff(g, u) <= 2.0) {
+        matches++
       }
     }
     if (matches > maxMatches) {
@@ -150,7 +192,7 @@ for (let i = 0; i < B64_CHARS.length; i++) {
  * Fast direct in-memory Base64 to ArrayBuffer decoder.
  * Completely avoids Chromium's URL-length limits on giant data URIs.
  */
-function base64ToArrayBuffer(base64Str: string): ArrayBuffer {
+export function base64ToArrayBuffer(base64Str: string): ArrayBuffer {
   const commaIdx = base64Str.indexOf(',')
   const b64 = commaIdx >= 0 ? base64Str.slice(commaIdx + 1).replace(/\s/g, '') : base64Str.replace(/\s/g, '')
 
@@ -212,7 +254,7 @@ export async function calculateVocalScore(guideUrl: string, userUrl: string): Pr
   const userPitches = extractPitchTrack(userBuf)
 
   // Align potential recording device latency
-  const shift = findBestLatencyOffset(guidePitches, userPitches, 10)
+  const shift = findBestLatencyOffset(guidePitches, userPitches, 20)
 
   let totalGuideVoiced = 0
   let totalUserVoiced = 0
@@ -222,23 +264,33 @@ export async function calculateVocalScore(guideUrl: string, userUrl: string): Pr
   let missCount = 0
 
   const compareLength = guidePitches.length
+  const jitterWindow = 2 // +/- 60ms local phrasing tolerance
 
   for (let i = 0; i < compareLength; i++) {
     const g = guidePitches[i]
     const uIdx = i + shift
-    const u = uIdx >= 0 && uIdx < userPitches.length ? userPitches[uIdx] : null
+    const uExact = uIdx >= 0 && uIdx < userPitches.length ? userPitches[uIdx] : null
 
     if (g !== null) {
       totalGuideVoiced++
-      if (u !== null) {
-        overlappingVoiced++
-        // Octave-invariant pitch distance in semitones
-        let diff = Math.abs(g - u) % 12
-        if (diff > 6) diff = 12 - diff
 
-        if (diff <= 0.8) {
+      // Pick the closest matching user pitch within +/- 60ms to forgive micro-timing jitter
+      let bestDiff = Infinity
+      for (let offset = -jitterWindow; offset <= jitterWindow; offset++) {
+        const idx = uIdx + offset
+        if (idx < 0 || idx >= userPitches.length) continue
+        const uCandidate = userPitches[idx]
+        if (uCandidate !== null) {
+          const diff = octaveInvariantSemitoneDiff(g, uCandidate)
+          if (diff < bestDiff) bestDiff = diff
+        }
+      }
+
+      if (bestDiff < Infinity) {
+        overlappingVoiced++
+        if (bestDiff <= 1.2) {
           perfectCount++
-        } else if (diff <= 1.8) {
+        } else if (bestDiff <= 2.5) {
           goodCount++
         } else {
           missCount++
@@ -248,7 +300,7 @@ export async function calculateVocalScore(guideUrl: string, userUrl: string): Pr
       }
     }
 
-    if (u !== null) {
+    if (uExact !== null) {
       totalUserVoiced++
     }
   }
@@ -272,12 +324,13 @@ export async function calculateVocalScore(guideUrl: string, userUrl: string): Pr
   }
 
   // Pitch Accuracy (% of guide notes matched within tolerance)
-  const pitchRaw = ((perfectCount * 1.0 + goodCount * 0.65) / totalGuideVoiced) * 100
+  const pitchRaw = ((perfectCount * 1.0 + goodCount * 0.75) / totalGuideVoiced) * 100
   const pitchScore = Math.min(100, Math.max(0, Math.round(pitchRaw)))
 
-  // Timing overlap (Intersection over Union of voiced activity)
-  const unionVoiced = totalGuideVoiced + totalUserVoiced - overlappingVoiced
-  const timingRaw = unionVoiced > 0 ? (overlappingVoiced / unionVoiced) * 100 : 0
+  // Timing overlap (Dice similarity of voiced activity, more forgiving than strict IoU)
+  const clampedOverlap = Math.min(overlappingVoiced, totalGuideVoiced, totalUserVoiced)
+  const totalVoiced = totalGuideVoiced + totalUserVoiced
+  const timingRaw = totalVoiced > 0 ? ((2 * clampedOverlap) / totalVoiced) * 100 : 0
   const timingScore = Math.min(100, Math.max(0, Math.round(timingRaw)))
 
   // Weighted overall score
@@ -291,28 +344,24 @@ export async function calculateVocalScore(guideUrl: string, userUrl: string): Pr
 
   // Grade classification
   let grade: 'S' | 'A' | 'B' | 'C' | 'D' = 'D'
-  if (overallScore >= 90) grade = 'S'
-  else if (overallScore >= 80) grade = 'A'
-  else if (overallScore >= 70) grade = 'B'
-  else if (overallScore >= 50) grade = 'C'
+  if (overallScore >= 85) grade = 'S'
+  else if (overallScore >= 70) grade = 'A'
+  else if (overallScore >= 55) grade = 'B'
+  else if (overallScore >= 35) grade = 'C'
   else grade = 'D'
 
   // Qualitative feedback
   let feedback = ''
   if (grade === 'S') {
-    feedback =
-      'Outstanding performance! Superb pitch accuracy and tight rhythmic alignment with the guide track.'
+    feedback = "Are you sure you're not the original singer?"
   } else if (grade === 'A') {
-    feedback =
-      'Great job! Strong vocal control with very close pitch tracking on the majority of the melody.'
+    feedback = 'You could probably post covers online!'
   } else if (grade === 'B') {
-    feedback = 'Solid take! Good sense of melody with minor pitch drift on transition notes.'
+    feedback = 'Thats pretty good!'
   } else if (grade === 'C') {
-    feedback =
-      'Promising start! Watch the melody phrasing and try to sustain notes with the reference vocals.'
+    feedback = "You've got a hidden talent! Please keep it hidden!!!"
   } else {
-    feedback =
-      'Keep practicing! Focus on locking onto the reference melody pitch and starting phrases in rhythm.'
+    feedback = 'You tried.'
   }
 
   return {
