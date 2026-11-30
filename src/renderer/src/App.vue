@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import { PhWaveform } from '@phosphor-icons/vue'
+import {
+  prepareBackingAudio,
+  requestRawMicrophoneStream,
+  type PreparedBackingAudio
+} from './utils/audioRecording'
 
 // Functional Track States
 const urlNormal = ref('')
@@ -40,6 +45,7 @@ let mediaRecorder: MediaRecorder | null = null
 let recordingTimer: ReturnType<typeof setInterval> | null = null
 let audioChunks: Blob[] = []
 let backingAudioElem: HTMLAudioElement | null = null
+let activeBacking: PreparedBackingAudio | null = null
 
 const formatTimer = (seconds: number) => {
   const m = Math.floor(seconds / 60).toString().padStart(2, '0')
@@ -53,9 +59,20 @@ const startRecording = async () => {
     return
   }
 
+  let stream: MediaStream | null = null
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    stream = await requestRawMicrophoneStream()
     audioChunks = []
+
+    if (playBackingWhileRecording.value && audioUrlInstrumental.value) {
+      statusRecording.value = 'Preparing instrumental...'
+      activeBacking?.cleanup()
+      activeBacking = await prepareBackingAudio(audioUrlInstrumental.value, backingAudioElem)
+      backingAudioElem = activeBacking.audio
+    } else {
+      activeBacking?.cleanup()
+      activeBacking = null
+    }
 
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
       ? 'audio/webm;codecs=opus'
@@ -63,7 +80,8 @@ const startRecording = async () => {
       ? 'audio/webm'
       : 'audio/mp4'
 
-    mediaRecorder = new MediaRecorder(stream, { mimeType })
+    const capturedStream = stream
+    mediaRecorder = new MediaRecorder(capturedStream, { mimeType })
 
     mediaRecorder.ondataavailable = (event) => {
       if (event.data.size > 0) {
@@ -73,9 +91,12 @@ const startRecording = async () => {
 
     mediaRecorder.onstop = async () => {
       // Stop all mic tracks
-      stream.getTracks().forEach((track) => track.stop())
+      capturedStream.getTracks().forEach((track) => track.stop())
 
-      if (backingAudioElem) {
+      if (activeBacking) {
+        activeBacking.cleanup()
+        activeBacking = null
+      } else if (backingAudioElem) {
         backingAudioElem.pause()
         backingAudioElem.currentTime = 0
       }
@@ -100,6 +121,12 @@ const startRecording = async () => {
       }
     }
 
+    if (activeBacking) {
+      await activeBacking.audio
+        .play()
+        .catch((e) => console.warn('Could not auto-play backing track:', e))
+    }
+
     mediaRecorder.start(250)
     isRecording.value = true
     recordingDuration.value = 0
@@ -109,16 +136,10 @@ const startRecording = async () => {
     recordingTimer = setInterval(() => {
       recordingDuration.value++
     }, 1000)
-
-    if (playBackingWhileRecording.value && audioUrlInstrumental.value) {
-      if (!backingAudioElem) {
-        backingAudioElem = new Audio()
-      }
-      backingAudioElem.src = audioUrlInstrumental.value
-      backingAudioElem.currentTime = 0
-      backingAudioElem.play().catch((e) => console.warn('Could not auto-play backing track:', e))
-    }
   } catch (err: any) {
+    stream?.getTracks().forEach((track) => track.stop())
+    activeBacking?.cleanup()
+    activeBacking = null
     console.error('Microphone error:', err)
     if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
       statusRecording.value = 'Mic permission denied'

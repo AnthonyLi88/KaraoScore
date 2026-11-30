@@ -157,7 +157,7 @@ for (let i = 0; i < B64_CHARS.length; i++) {
  * Fast direct in-memory Base64 to ArrayBuffer decoder.
  * Completely avoids Chromium's URL-length limits on giant data URIs.
  */
-function base64ToArrayBuffer(base64Str: string): ArrayBuffer {
+export function base64ToArrayBuffer(base64Str: string): ArrayBuffer {
   const commaIdx = base64Str.indexOf(',')
   const b64 = commaIdx >= 0 ? base64Str.slice(commaIdx + 1).replace(/\s/g, '') : base64Str.replace(/\s/g, '')
 
