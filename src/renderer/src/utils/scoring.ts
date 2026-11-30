@@ -47,10 +47,16 @@ function computeAdaptiveMinRms(
   return Math.min(0.012, Math.max(0.0004, refRms * 0.08))
 }
 
+export interface PitchCurvePreview {
+  pitches: (number | null)[]
+  duration: number
+  hopSeconds: number
+}
+
 /**
  * Detects fundamental frequency using Normalized Autocorrelation with parabolic interpolation.
  */
-function detectPitch(buffer: Float32Array, sampleRate: number, minRms: number): number | null {
+export function detectPitch(buffer: Float32Array, sampleRate: number, minRms: number): number | null {
   const minFreq = 70 // C2
   const maxFreq = 900 // ~A5
   const minLag = Math.floor(sampleRate / maxFreq)
@@ -100,7 +106,7 @@ function detectPitch(buffer: Float32Array, sampleRate: number, minRms: number): 
   return null
 }
 
-function freqToMidi(freq: number): number {
+export function freqToMidi(freq: number): number {
   return 69 + 12 * Math.log2(freq / 440)
 }
 
@@ -241,6 +247,22 @@ async function decodeAudio(url: string): Promise<AudioBuffer> {
     })
   } finally {
     audioCtx.close().catch(() => {})
+  }
+}
+
+/**
+ * Extracts a MIDI pitch contour and track duration for live stage visualization.
+ */
+export async function extractGuidePitchPreview(
+  guideUrl: string,
+  hopSeconds = 0.03
+): Promise<PitchCurvePreview> {
+  const buffer = await decodeAudio(guideUrl)
+  const pitches = extractPitchTrack(buffer, hopSeconds)
+  return {
+    pitches,
+    duration: buffer.duration,
+    hopSeconds
   }
 }
 
