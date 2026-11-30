@@ -35,8 +35,14 @@ const allShortcuts: ShortcutItem[] = [
     category: 'Navigation'
   },
   {
-    id: 'nav-library',
+    id: 'nav-sing',
     keys: ['Ctrl', '3'],
+    description: 'Switch to Singing Stage',
+    category: 'Navigation'
+  },
+  {
+    id: 'nav-library',
+    keys: ['Ctrl', '4'],
     description: 'Switch to Library View',
     category: 'Navigation'
   },
