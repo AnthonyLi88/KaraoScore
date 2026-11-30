@@ -13,14 +13,21 @@ import {
   PhFire,
   PhTrophy,
   PhPlay,
+  PhPause,
   PhStop,
-  PhLightning
+  PhLightning,
+  PhArrowsClockwise,
+  PhSlidersHorizontal,
+  PhSpeakerHigh,
+  PhStar
 } from '@phosphor-icons/vue'
 import {
+  calculateVocalScore,
   detectPitch,
   freqToMidi,
   extractGuidePitchPreview,
-  type PitchCurvePreview
+  type PitchCurvePreview,
+  type ScoreResult
 } from '../utils/scoring'
 import {
   prepareBackingAudio,
@@ -50,6 +57,23 @@ const recordingDuration = ref(0)
 const backingDuration = ref(0)
 const statusRecording = ref('')
 const recordingFileName = ref('')
+
+// Scoring & Results States
+const isCalculatingScore = ref(false)
+const scoreError = ref('')
+const scoreResult = ref<ScoreResult | null>(null)
+const autoScoreOnFinish = ref(true)
+
+// Compiled Sung Mix Preview States (Vocals + Instrumental dual-sync mock player)
+const vocalMixGain = ref(85)
+const instMixGain = ref(70)
+const isMixPlaying = ref(false)
+const mixCurrentTime = ref(0)
+const mixDuration = ref(0)
+let mixVocalElem: HTMLAudioElement | null = null
+let mixInstElem: HTMLAudioElement | null = null
+let mixVocalPrepared: PreparedBackingAudio | null = null
+let mixInstPrepared: PreparedBackingAudio | null = null
 
 // Live Game HUD & Visualizer States
 const stageCanvas = ref<HTMLCanvasElement | null>(null)
@@ -185,10 +209,145 @@ watch(
 
 // Automatically switch to upload mode if a test recording is loaded while mic cannot record
 watch(audioUrlRecording, (newRec) => {
+  scoreResult.value = null
+  scoreError.value = ''
+  cleanupMixPlayer()
   if (newRec && !canRecord.value) {
     stageMode.value = 'upload'
   }
 })
+
+watch(audioUrlVocals, () => {
+  scoreResult.value = null
+  scoreError.value = ''
+})
+
+watch(audioUrlInstrumental, () => {
+  cleanupMixPlayer()
+})
+
+watch([vocalMixGain, instMixGain], () => {
+  if (mixVocalElem) mixVocalElem.volume = Math.max(0, Math.min(1, vocalMixGain.value / 100))
+  if (mixInstElem) mixInstElem.volume = Math.max(0, Math.min(1, instMixGain.value / 100))
+})
+
+async function calculateScore(): Promise<void> {
+  if (!canScore.value || !audioUrlVocals.value || !audioUrlRecording.value) return
+
+  isCalculatingScore.value = true
+  scoreError.value = ''
+  try {
+    const result = await calculateVocalScore(audioUrlVocals.value, audioUrlRecording.value)
+    scoreResult.value = result
+  } catch (err: any) {
+    console.error('Scoring error:', err)
+    scoreError.value = err.message || 'Failed to analyze vocal audio.'
+  } finally {
+    isCalculatingScore.value = false
+  }
+}
+
+function cleanupMixPlayer(): void {
+  mixVocalPrepared?.cleanup()
+  mixVocalPrepared = null
+  mixInstPrepared?.cleanup()
+  mixInstPrepared = null
+  if (mixVocalElem) {
+    mixVocalElem.onloadedmetadata = null
+    mixVocalElem.ontimeupdate = null
+    mixVocalElem.onended = null
+    mixVocalElem = null
+  }
+  mixInstElem = null
+  isMixPlaying.value = false
+  mixCurrentTime.value = 0
+  mixDuration.value = 0
+}
+
+const mixProgressPercent = computed(() => {
+  if (!mixDuration.value || mixDuration.value <= 0) return 0
+  return Math.min(100, (mixCurrentTime.value / mixDuration.value) * 100)
+})
+
+async function toggleCompiledMix(): Promise<void> {
+  if (!audioUrlRecording.value) return
+
+  if (isMixPlaying.value && mixVocalElem) {
+    mixVocalElem.pause()
+    mixInstElem?.pause()
+    isMixPlaying.value = false
+    return
+  }
+
+  if (!mixVocalElem) {
+    mixVocalPrepared = await prepareBackingAudio(audioUrlRecording.value)
+    mixVocalElem = mixVocalPrepared.audio
+    mixVocalElem.volume = Math.max(0, Math.min(1, vocalMixGain.value / 100))
+
+    if (audioUrlInstrumental.value) {
+      mixInstPrepared = await prepareBackingAudio(audioUrlInstrumental.value)
+      mixInstElem = mixInstPrepared.audio
+      mixInstElem.volume = Math.max(0, Math.min(1, instMixGain.value / 100))
+    }
+
+    if (mixVocalElem.duration && !isNaN(mixVocalElem.duration)) {
+      mixDuration.value = mixVocalElem.duration
+    }
+    mixVocalElem.onloadedmetadata = () => {
+      if (mixVocalElem && !isNaN(mixVocalElem.duration)) {
+        mixDuration.value = mixVocalElem.duration
+      }
+    }
+    mixVocalElem.ontimeupdate = () => {
+      if (mixVocalElem) {
+        mixCurrentTime.value = mixVocalElem.currentTime
+      }
+    }
+    mixVocalElem.onended = () => {
+      isMixPlaying.value = false
+      mixCurrentTime.value = 0
+      if (mixInstElem) {
+        mixInstElem.pause()
+        mixInstElem.currentTime = 0
+      }
+    }
+  }
+
+  try {
+    if (mixInstElem) {
+      mixInstElem.currentTime = mixVocalElem.currentTime
+      await Promise.all([mixVocalElem.play(), mixInstElem.play()])
+    } else {
+      await mixVocalElem.play()
+    }
+    isMixPlaying.value = true
+  } catch (err) {
+    console.warn('Compiled mix playback failed:', err)
+    isMixPlaying.value = false
+  }
+}
+
+function seekCompiledMix(event: MouseEvent): void {
+  if (!mixVocalElem || !mixDuration.value) return
+  const target = event.currentTarget as HTMLElement
+  const rect = target.getBoundingClientRect()
+  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+  const nextTime = ratio * mixDuration.value
+  mixVocalElem.currentTime = nextTime
+  if (mixInstElem) {
+    mixInstElem.currentTime = nextTime
+  }
+  mixCurrentTime.value = nextTime
+}
+
+function resetForRetry(): void {
+  cleanupMixPlayer()
+  scoreResult.value = null
+  scoreError.value = ''
+  liveCombo.value = 0
+  liveMaxCombo.value = 0
+  stageMode.value = canRecord.value ? 'live' : 'upload'
+}
 
 function setupMicAnalyser(stream: MediaStream): void {
   cleanupMicAnalyser()
@@ -532,6 +691,10 @@ async function startRecording(): Promise<void> {
         recordingFileName.value = `Local Take (${formatTimer(recordingDuration.value)})`
         statusRecording.value = result.error ? `Saved locally: ${result.error}` : 'Take ready'
       }
+
+      if (autoScoreOnFinish.value && canScore.value) {
+        await calculateScore()
+      }
     }
 
     if (activeBacking) {
@@ -625,6 +788,7 @@ onUnmounted(() => {
   activeMicStream?.getTracks().forEach((t) => t.stop())
   cleanupMicAnalyser()
   activeBacking?.cleanup()
+  cleanupMixPlayer()
 })
 </script>
 
@@ -817,6 +981,10 @@ onUnmounted(() => {
               <input v-model="enableCountdown" type="checkbox" :disabled="isRecording" />
               <span>3-2-1 countdown</span>
             </label>
+            <label class="stage-toggle">
+              <input v-model="autoScoreOnFinish" type="checkbox" :disabled="isRecording" />
+              <span>Auto-score on finish</span>
+            </label>
           </div>
 
           <span v-if="statusRecording" class="status-readout">{{ statusRecording }}</span>
@@ -839,6 +1007,195 @@ onUnmounted(() => {
         </div>
       </div>
     </section>
+
+    <!-- Compiled Sung Song Preview & Results Grid -->
+    <div v-if="audioUrlRecording || canScore" class="results-stage-grid">
+      <!-- Compiled Song Mix Mock-up Card -->
+      <section v-if="audioUrlRecording" class="mix-card">
+        <div class="card-head">
+          <div class="card-title-group">
+            <span class="mix-icon">
+              <PhSlidersHorizontal :size="18" weight="bold" />
+            </span>
+            <div>
+              <h3>Compiled Sung Cover Preview</h3>
+              <p>Play your vocal take layered live over the instrumental backing track</p>
+            </div>
+          </div>
+          <span class="mock-tag">SYNCED MIX MOCK-UP</span>
+        </div>
+
+        <!-- Custom Dual-Track Player -->
+        <div class="mix-player">
+          <button
+            class="mix-play-btn"
+            :title="isMixPlaying ? 'Pause Compiled Mix' : 'Play Compiled Mix'"
+            @click="toggleCompiledMix"
+          >
+            <PhPause v-if="isMixPlaying" :size="16" weight="fill" />
+            <PhPlay v-else :size="16" weight="fill" />
+          </button>
+
+          <div class="mix-scrub-col">
+            <div class="mix-track-bar" title="Seek compiled mix" @click="seekCompiledMix">
+              <div class="mix-track-fill" :style="{ width: mixProgressPercent + '%' }"></div>
+            </div>
+            <div class="mix-time-row">
+              <span>{{ formatTimer(mixCurrentTime) }}</span>
+              <span>{{ mixDuration ? formatTimer(mixDuration) : '--:--' }}</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Vocal / Instrumental Mix Sliders -->
+        <div class="mix-sliders">
+          <label class="balance-item">
+            <span class="balance-label">
+              <PhMicrophone :size="13" weight="bold" />
+              <span>Your Vocals</span>
+              <strong>{{ vocalMixGain }}%</strong>
+            </span>
+            <input v-model.number="vocalMixGain" type="range" min="0" max="100" class="mix-slider" />
+          </label>
+          <label v-if="audioUrlInstrumental" class="balance-item">
+            <span class="balance-label">
+              <PhSpeakerHigh :size="13" weight="bold" />
+              <span>Instrumental</span>
+              <strong>{{ instMixGain }}%</strong>
+            </span>
+            <input v-model.number="instMixGain" type="range" min="0" max="100" class="mix-slider cyan" />
+          </label>
+        </div>
+
+        <!-- Raw Vocal Take Audio Element -->
+        <div class="raw-take-wrap">
+          <span class="raw-label">Isolated vocal take preview:</span>
+          <audio :src="audioUrlRecording" controls class="raw-audio"></audio>
+        </div>
+      </section>
+
+      <!-- Arcade Scorecard Results Card -->
+      <section class="scorecard-panel" :class="{ 'is-locked': !canScore }">
+        <div class="card-head">
+          <div class="card-title-group">
+            <span class="trophy-icon" :class="{ ready: canScore }">
+              <PhTrophy :size="18" weight="fill" />
+            </span>
+            <div>
+              <h3>Performance Scorecard</h3>
+              <p v-if="canScore">Pitch precision, rhythm alignment, and hit accuracy breakdown</p>
+              <p v-else class="warn-text">Requires both isolated guide vocals and your vocal take</p>
+            </div>
+          </div>
+
+          <div class="score-head-actions">
+            <button
+              class="btn-evaluate"
+              :disabled="!canScore || isCalculatingScore"
+              @click="calculateScore"
+            >
+              <PhStar :size="14" weight="fill" />
+              <span>
+                {{
+                  isCalculatingScore
+                    ? 'Evaluating...'
+                    : scoreResult
+                      ? 'Re-Score Take'
+                      : 'Evaluate Performance'
+                }}
+              </span>
+            </button>
+            <button v-if="scoreResult" class="btn-retry" title="Clear score &amp; sing again" @click="resetForRetry">
+              <PhArrowsClockwise :size="14" weight="bold" />
+              <span>Sing Again</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="scoreError" class="score-error-box">{{ scoreError }}</div>
+
+        <!-- Evaluated Arcade Results -->
+        <div v-if="scoreResult" class="arcade-results">
+          <div class="results-hero">
+            <div class="rank-emblem" :class="'grade-' + scoreResult.grade.toLowerCase()">
+              <span class="rank-letter">{{ scoreResult.grade }}</span>
+              <span class="rank-caption">RANK</span>
+            </div>
+
+            <div class="hero-score-col">
+              <div class="total-score-row">
+                <span class="total-num">{{ scoreResult.overallScore }}</span>
+                <span class="total-max">/ 100 PTS</span>
+              </div>
+              <div class="hero-meter">
+                <div
+                  class="hero-meter-fill"
+                  :class="'fill-' + scoreResult.grade.toLowerCase()"
+                  :style="{ width: scoreResult.overallScore + '%' }"
+                ></div>
+              </div>
+              <p class="hero-feedback">{{ scoreResult.feedback }}</p>
+            </div>
+          </div>
+
+          <div class="stats-quad">
+            <div class="stat-tile">
+              <div class="stat-head">
+                <span>Pitch Accuracy</span>
+                <strong>{{ scoreResult.pitchScore }}%</strong>
+              </div>
+              <div class="stat-bar">
+                <div class="stat-fill orange" :style="{ width: scoreResult.pitchScore + '%' }"></div>
+              </div>
+              <span class="stat-sub">Semitone melody tracking</span>
+            </div>
+
+            <div class="stat-tile">
+              <div class="stat-head">
+                <span>Rhythm &amp; Timing</span>
+                <strong>{{ scoreResult.timingScore }}%</strong>
+              </div>
+              <div class="stat-bar">
+                <div class="stat-fill cyan" :style="{ width: scoreResult.timingScore + '%' }"></div>
+              </div>
+              <span class="stat-sub">Phrase entrance &amp; sustain</span>
+            </div>
+
+            <div class="stat-tile">
+              <div class="stat-head">
+                <span>Stage Streak</span>
+                <strong>x{{ liveMaxCombo }}</strong>
+              </div>
+              <div class="stat-frames">
+                {{ scoreResult.matchedFrames }} / {{ scoreResult.totalVoicedFrames }} frames hit
+              </div>
+              <span class="stat-sub">Max live combo streak</span>
+            </div>
+
+            <div class="stat-tile">
+              <div class="stat-head">
+                <span>Notes Hit</span>
+                <strong>{{ scoreResult.details.perfectPercent + scoreResult.details.goodPercent }}%</strong>
+              </div>
+              <div class="hit-stack">
+                <div class="hit-seg perfect" :style="{ width: scoreResult.details.perfectPercent + '%' }"></div>
+                <div class="hit-seg good" :style="{ width: scoreResult.details.goodPercent + '%' }"></div>
+                <div class="hit-seg miss" :style="{ width: scoreResult.details.missPercent + '%' }"></div>
+              </div>
+              <div class="hit-legend">
+                <span><i class="dot p"></i>{{ scoreResult.details.perfectPercent }}% Perf</span>
+                <span><i class="dot g"></i>{{ scoreResult.details.goodPercent }}% Good</span>
+                <span><i class="dot m"></i>{{ scoreResult.details.missPercent }}% Miss</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-else-if="canScore && !isCalculatingScore" class="score-awaiting">
+          <span>Vocal take ready &mdash; click <strong>Evaluate Performance</strong> to reveal your arcade rank &amp; accuracy breakdown.</span>
+        </div>
+      </section>
+    </div>
   </div>
 </template>
 
@@ -1471,5 +1828,528 @@ onUnmounted(() => {
   50% {
     opacity: 0.4;
   }
+}
+
+/* Results & Compiled Cover Grid */
+.results-stage-grid {
+  display: grid;
+  grid-template-columns: minmax(300px, 0.9fr) minmax(360px, 1.3fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .results-stage-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mix-card,
+.scorecard-panel {
+  background: #12141c;
+  border: 1px solid #242838;
+  border-radius: 14px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.scorecard-panel.is-locked {
+  opacity: 0.72;
+}
+
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.card-title-group h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #fff;
+}
+
+.card-title-group p {
+  margin: 2px 0 0 0;
+  font-size: 11.5px;
+  color: #8b92a0;
+}
+
+.warn-text {
+  color: #f59e0b !important;
+}
+
+.mix-icon,
+.trophy-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.mix-icon {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+}
+
+.trophy-icon {
+  background: #1a1c26;
+  color: #6b7280;
+}
+
+.trophy-icon.ready {
+  background: rgba(251, 191, 36, 0.15);
+  color: #fbbf24;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+}
+
+.mock-tag {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #a855f7;
+  background: rgba(168, 85, 247, 0.12);
+  border: 1px solid rgba(168, 85, 247, 0.3);
+  padding: 3px 8px;
+  border-radius: 5px;
+}
+
+/* Compiled Mix Player */
+.mix-player {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #0b0d13;
+  border: 1px solid #1e2232;
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.mix-play-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: none;
+  background: linear-gradient(135deg, #06b6d4, #3b82f6);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  box-shadow: 0 3px 12px rgba(6, 182, 212, 0.35);
+}
+
+.mix-play-btn:hover {
+  filter: brightness(1.1);
+}
+
+.mix-scrub-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mix-track-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: #1b1f2e;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.mix-track-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #06b6d4, #a855f7);
+  border-radius: 999px;
+}
+
+.mix-time-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #94a3b8;
+}
+
+.mix-sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.balance-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.balance-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+}
+
+.balance-label strong {
+  margin-left: auto;
+  color: #fff;
+}
+
+.mix-slider {
+  width: 100%;
+  accent-color: #ea580c;
+  cursor: pointer;
+}
+
+.mix-slider.cyan {
+  accent-color: #06b6d4;
+}
+
+.raw-take-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid #1e2232;
+}
+
+.raw-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.raw-audio {
+  width: 100%;
+  height: 34px;
+}
+
+/* Scorecard Header Actions */
+.score-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-evaluate {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: linear-gradient(135deg, #ea580c, #f97316);
+  color: #fff;
+  border: none;
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 3px 12px rgba(234, 88, 12, 0.3);
+}
+
+.btn-evaluate:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.btn-evaluate:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.btn-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: #1b1f2e;
+  border: 1px solid #2d3347;
+  color: #e2e8f0;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-retry:hover {
+  background: #252a3d;
+  color: #fff;
+}
+
+.score-error-box {
+  font-size: 12px;
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.score-awaiting {
+  font-size: 12.5px;
+  color: #94a3b8;
+  padding: 16px;
+  border-radius: 10px;
+  background: #0c0e14;
+  border: 1px dashed #24293d;
+  text-align: center;
+}
+
+/* Arcade Results Card */
+.arcade-results {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.results-hero {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 14px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #0d0f17 0%, #151824 100%);
+  border: 1px solid #262b3d;
+}
+
+.rank-emblem {
+  width: 72px;
+  height: 72px;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border: 2px solid;
+}
+
+.rank-emblem.grade-s {
+  background: radial-gradient(circle, rgba(251, 191, 36, 0.25), #151107);
+  border-color: #fbbf24;
+  color: #fbbf24;
+  box-shadow: 0 0 22px rgba(251, 191, 36, 0.3);
+}
+
+.rank-emblem.grade-a {
+  background: radial-gradient(circle, rgba(52, 211, 153, 0.22), #081510);
+  border-color: #34d399;
+  color: #34d399;
+  box-shadow: 0 0 20px rgba(52, 211, 153, 0.28);
+}
+
+.rank-emblem.grade-b {
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.22), #08131b);
+  border-color: #38bdf8;
+  color: #38bdf8;
+  box-shadow: 0 0 20px rgba(56, 189, 248, 0.28);
+}
+
+.rank-emblem.grade-c {
+  background: radial-gradient(circle, rgba(251, 146, 60, 0.22), #190e08);
+  border-color: #fb923c;
+  color: #fb923c;
+}
+
+.rank-emblem.grade-d {
+  background: radial-gradient(circle, rgba(248, 113, 113, 0.22), #18080a);
+  border-color: #f87171;
+  color: #f87171;
+}
+
+.rank-letter {
+  font-size: 32px;
+  font-weight: 900;
+  line-height: 1;
+}
+
+.rank-caption {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  opacity: 0.85;
+  margin-top: 2px;
+}
+
+.hero-score-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.total-score-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.total-num {
+  font-size: 32px;
+  font-weight: 900;
+  color: #fff;
+  line-height: 1;
+}
+
+.total-max {
+  font-size: 12px;
+  font-weight: 700;
+  color: #64748b;
+}
+
+.hero-meter {
+  height: 9px;
+  border-radius: 999px;
+  background: #1a1d2b;
+  overflow: hidden;
+}
+
+.hero-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.6s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.hero-meter-fill.fill-s {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+.hero-meter-fill.fill-a {
+  background: linear-gradient(90deg, #10b981, #34d399);
+}
+.hero-meter-fill.fill-b {
+  background: linear-gradient(90deg, #0284c7, #38bdf8);
+}
+.hero-meter-fill.fill-c {
+  background: linear-gradient(90deg, #ea580c, #fb923c);
+}
+.hero-meter-fill.fill-d {
+  background: linear-gradient(90deg, #dc2626, #f87171);
+}
+
+.hero-feedback {
+  margin: 2px 0 0 0;
+  font-size: 12.5px;
+  color: #e2e8f0;
+}
+
+.stats-quad {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.stat-tile {
+  background: #0e1017;
+  border: 1px solid #202436;
+  border-radius: 10px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stat-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.stat-head strong {
+  font-size: 13px;
+  color: #fff;
+}
+
+.stat-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: #1a1e2e;
+  overflow: hidden;
+}
+
+.stat-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+
+.stat-fill.orange {
+  background: linear-gradient(90deg, #ea580c, #fb923c);
+}
+
+.stat-fill.cyan {
+  background: linear-gradient(90deg, #06b6d4, #38bdf8);
+}
+
+.stat-frames {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #fbbf24;
+}
+
+.stat-sub {
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.hit-stack {
+  height: 7px;
+  border-radius: 999px;
+  display: flex;
+  background: #1a1e2e;
+  overflow: hidden;
+}
+
+.hit-seg.perfect {
+  background: #10b981;
+}
+.hit-seg.good {
+  background: #38bdf8;
+}
+.hit-seg.miss {
+  background: #ef4444;
+}
+
+.hit-legend {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.hit-legend .dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-right: 4px;
+}
+
+.dot.p {
+  background: #10b981;
+}
+.dot.g {
+  background: #38bdf8;
+}
+.dot.m {
+  background: #ef4444;
 }
 </style>
