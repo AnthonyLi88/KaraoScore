@@ -14,22 +14,56 @@ export interface ScoreResult {
 }
 
 /**
+ * Computes frame RMS values across the mono signal and derives a track-relative
+ * silence floor so quiet mics and loud mastered tracks are scored consistently.
+ */
+function computeAdaptiveMinRms(
+  mono: Float32Array,
+  hopSize: number,
+  windowSize: number,
+  totalFrames: number
+): number {
+  const activeRms: number[] = []
+  for (let i = 0; i < totalFrames; i++) {
+    const start = i * hopSize
+    let sumSq = 0
+    for (let j = 0; j < windowSize; j++) {
+      const s = mono[start + j]
+      sumSq += s * s
+    }
+    const rms = Math.sqrt(sumSq / windowSize)
+    if (rms > 0.0002) {
+      activeRms.push(rms)
+    }
+  }
+
+  if (activeRms.length === 0) return 0.0004
+
+  activeRms.sort((a, b) => a - b)
+  const p90Idx = Math.min(activeRms.length - 1, Math.floor(activeRms.length * 0.9))
+  const refRms = activeRms[p90Idx]
+
+  // Keep frames down to ~22 dB below the track's typical voiced level
+  return Math.min(0.012, Math.max(0.0004, refRms * 0.08))
+}
+
+/**
  * Detects fundamental frequency using Normalized Autocorrelation with parabolic interpolation.
  */
-function detectPitch(buffer: Float32Array, sampleRate: number): number | null {
+function detectPitch(buffer: Float32Array, sampleRate: number, minRms: number): number | null {
   const minFreq = 70 // C2
   const maxFreq = 900 // ~A5
   const minLag = Math.floor(sampleRate / maxFreq)
   const maxLag = Math.floor(sampleRate / minFreq)
   const W = buffer.length
 
-  // Energy check (RMS) to filter out breath, background hum and silence
+  // Energy check (RMS) relative to track level to filter out silence
   let sumSq = 0
   for (let i = 0; i < W; i++) {
     sumSq += buffer[i] * buffer[i]
   }
   const rms = Math.sqrt(sumSq / W)
-  if (rms < 0.008) return null
+  if (rms < minRms) return null
 
   let bestLag = -1
   let maxCorr = -1
@@ -92,6 +126,7 @@ function extractPitchTrack(audioBuffer: AudioBuffer, hopSeconds = 0.03): (number
   const hopSize = Math.floor(sampleRate * hopSeconds)
   const windowSize = 2048
   const totalFrames = Math.floor((length - windowSize) / hopSize)
+  const minRms = computeAdaptiveMinRms(mono, hopSize, windowSize, totalFrames)
   const pitchTrack: (number | null)[] = []
   const frameBuf = new Float32Array(windowSize)
 
@@ -100,7 +135,7 @@ function extractPitchTrack(audioBuffer: AudioBuffer, hopSeconds = 0.03): (number
     for (let j = 0; j < windowSize; j++) {
       frameBuf[j] = mono[start + j]
     }
-    const freq = detectPitch(frameBuf, sampleRate)
+    const freq = detectPitch(frameBuf, sampleRate, minRms)
     pitchTrack.push(freq ? freqToMidi(freq) : null)
   }
 
