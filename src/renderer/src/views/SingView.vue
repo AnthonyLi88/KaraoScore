@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import {
   PhMicrophoneStage,
   PhMicrophone,
@@ -11,8 +11,22 @@ import {
   PhCheckCircle,
   PhWarningCircle,
   PhFire,
-  PhTrophy
+  PhTrophy,
+  PhPlay,
+  PhStop,
+  PhLightning
 } from '@phosphor-icons/vue'
+import {
+  detectPitch,
+  freqToMidi,
+  extractGuidePitchPreview,
+  type PitchCurvePreview
+} from '../utils/scoring'
+import {
+  prepareBackingAudio,
+  requestRawMicrophoneStream,
+  type PreparedBackingAudio
+} from '../utils/audioRecording'
 
 // Synchronized session models (2-way bound with HomeApp shell)
 const songTitle = defineModel<string>('songTitle', { default: 'Midnight City' })
@@ -27,12 +41,46 @@ const emit = defineEmits<{
   (e: 'navigate', tab: 'home' | 'import' | 'sing' | 'library'): void
 }>()
 
-// Stage modes
+// Stage modes & controls
 const stageMode = ref<'live' | 'upload'>('live')
 const playBackingWhileRecording = ref(true)
 const enableCountdown = ref(true)
+const countdownValue = ref<number | null>(null)
+const recordingDuration = ref(0)
+const backingDuration = ref(0)
 const statusRecording = ref('')
 const recordingFileName = ref('')
+
+// Live Game HUD & Visualizer States
+const stageCanvas = ref<HTMLCanvasElement | null>(null)
+const guideCurve = ref<PitchCurvePreview | null>(null)
+const isExtractingGuideCurve = ref(false)
+const liveMicLevel = ref(0)
+const liveCombo = ref(0)
+const liveMaxCombo = ref(0)
+const liveNoteLabel = ref('--')
+const liveJudgement = ref<{ text: string; tone: 'perfect' | 'good' | 'idle' }>({
+  text: 'READY TO SING',
+  tone: 'idle'
+})
+
+// Internal recording & audio analysis handles
+let mediaRecorder: MediaRecorder | null = null
+let recordingTimer: ReturnType<typeof setInterval> | null = null
+let audioChunks: Blob[] = []
+let backingAudioElem: HTMLAudioElement | null = null
+let activeBacking: PreparedBackingAudio | null = null
+let micAnalysisCtx: AudioContext | null = null
+let micAnalyser: AnalyserNode | null = null
+let micSource: MediaStreamAudioSourceNode | null = null
+let activeMicStream: MediaStream | null = null
+let rafId: number | null = null
+let countdownAbort = false
+let stageStartPerf = 0
+let lastComboCheckTime = 0
+
+// Ring buffer of recent live user MIDI pitches for the scrolling ribbon
+const userPitchTrail: { time: number; midi: number | null }[] = []
 
 // Readiness checks
 const canRecord = computed(() => {
@@ -56,6 +104,9 @@ const isSingerInputLocked = computed(() => {
 })
 
 const stageStatusBadge = computed(() => {
+  if (countdownValue.value !== null) {
+    return { label: `COUNTDOWN ${countdownValue.value}`, tone: 'live' }
+  }
   if (isRecording.value) {
     return { label: 'LIVE ON STAGE', tone: 'live' }
   }
@@ -66,6 +117,514 @@ const stageStatusBadge = computed(() => {
     return { label: 'TAKE LOADED', tone: 'ready' }
   }
   return { label: 'SETUP NEEDED', tone: 'locked' }
+})
+
+const stageProgressPercent = computed(() => {
+  if (!backingDuration.value || backingDuration.value <= 0) return 0
+  return Math.min(100, (recordingDuration.value / backingDuration.value) * 100)
+})
+
+const mockLyricCue = computed(() => {
+  if (countdownValue.value !== null) return 'GET READY • TAKE A BREATH'
+  if (!isRecording.value) {
+    return audioUrlVocals.value
+      ? 'GUIDE MELODY EXTRACTED • HIT START PERFORMANCE TO PLAY'
+      : 'ARCADE STAGE MOCK-UP • LOAD TRACKS TO SYNC GUIDE MELODY'
+  }
+  const sec = recordingDuration.value
+  if (sec < 8) return 'INTRO • FOLLOW THE GOLDEN PITCH BARS'
+  if (sec < 22) return 'VERSE • KEEP STEADY BREATH SUPPORT'
+  if (sec % 16 < 8) return 'CHORUS • MATCH THE HIGH HARMONY'
+  return 'BRIDGE • HOLD SUSTAINED NOTES FOR COMBO'
+})
+
+function formatTimer(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds || 0))
+  const m = Math.floor(safe / 60)
+    .toString()
+    .padStart(2, '0')
+  const s = (safe % 60).toString().padStart(2, '0')
+  return `${m}:${s}`
+}
+
+function midiToNoteName(midi: number): string {
+  const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+  const rounded = Math.round(midi)
+  const note = names[((rounded % 12) + 12) % 12]
+  const octave = Math.floor(rounded / 12) - 1
+  return `${note}${octave}`
+}
+
+function octaveInvariantDiff(a: number, b: number): number {
+  let diff = Math.abs(a - b) % 12
+  if (diff > 6) diff = 12 - diff
+  return diff
+}
+
+// Pre-extract guide vocal pitch curve whenever isolated vocals load
+watch(
+  audioUrlVocals,
+  async (newUrl) => {
+    guideCurve.value = null
+    if (!newUrl) return
+    isExtractingGuideCurve.value = true
+    try {
+      const preview = await extractGuidePitchPreview(newUrl, 0.03)
+      guideCurve.value = preview
+      if (!backingDuration.value && preview.duration > 0) {
+        backingDuration.value = preview.duration
+      }
+    } catch (err) {
+      console.warn('Could not extract guide pitch preview:', err)
+    } finally {
+      isExtractingGuideCurve.value = false
+    }
+  },
+  { immediate: true }
+)
+
+// Automatically switch to upload mode if a test recording is loaded while mic cannot record
+watch(audioUrlRecording, (newRec) => {
+  if (newRec && !canRecord.value) {
+    stageMode.value = 'upload'
+  }
+})
+
+function setupMicAnalyser(stream: MediaStream): void {
+  cleanupMicAnalyser()
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+  micAnalysisCtx = new AudioCtx()
+  micAnalyser = micAnalysisCtx.createAnalyser()
+  micAnalyser.fftSize = 2048
+  micSource = micAnalysisCtx.createMediaStreamSource(stream)
+  micSource.connect(micAnalyser)
+}
+
+function cleanupMicAnalyser(): void {
+  if (micSource) {
+    micSource.disconnect()
+    micSource = null
+  }
+  if (micAnalyser) {
+    micAnalyser.disconnect()
+    micAnalyser = null
+  }
+  if (micAnalysisCtx) {
+    micAnalysisCtx.close().catch(() => {})
+    micAnalysisCtx = null
+  }
+  liveMicLevel.value = 0
+}
+
+function drawStageCanvas(): void {
+  const canvas = stageCanvas.value
+  if (canvas) {
+    const ctx = canvas.getContext('2d')
+    if (ctx) {
+      const dpr = window.devicePixelRatio || 1
+      const rect = canvas.getBoundingClientRect()
+      const targetW = Math.max(320, Math.floor(rect.width * dpr))
+      const targetH = Math.max(160, Math.floor(rect.height * dpr))
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW
+        canvas.height = targetH
+      }
+
+      const w = canvas.width
+      const h = canvas.height
+      ctx.clearRect(0, 0, w, h)
+
+      // 1. Background pitch lanes
+      const laneCount = 6
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)'
+      ctx.lineWidth = 1
+      for (let i = 1; i < laneCount; i++) {
+        const y = (h / laneCount) * i
+        ctx.beginPath()
+        ctx.moveTo(0, y)
+        ctx.lineTo(w, y)
+        ctx.stroke()
+      }
+
+      const playheadX = w * 0.24
+      const windowSeconds = 6.0 // 1.4s past, 4.6s upcoming
+      const pxPerSec = w / windowSeconds
+
+      const currentSec = isRecording.value
+        ? activeBacking?.audio && !activeBacking.audio.paused
+          ? activeBacking.audio.currentTime
+          : (performance.now() - stageStartPerf) / 1000
+        : (performance.now() / 1000) * 0.6 // gentle idle scroll preview
+
+      // MIDI display range: C3 (48) to C6 (84)
+      const minMidi = 48
+      const maxMidi = 84
+      const midiToY = (midi: number): number => {
+        const clamped = Math.max(minMidi, Math.min(maxMidi, midi))
+        const norm = (clamped - minMidi) / (maxMidi - minMidi)
+        return h * (0.86 - norm * 0.72)
+      }
+
+      // 2. Render guide vocal target bars (real if loaded, stylized arcade preview otherwise)
+      const curve = guideCurve.value
+      const startTime = currentSec - 1.4
+      const endTime = currentSec + 4.6
+
+      if (curve && curve.pitches.length > 0) {
+        const hop = curve.hopSeconds
+        const startIdx = Math.max(0, Math.floor(startTime / hop))
+        const endIdx = Math.min(curve.pitches.length - 1, Math.ceil(endTime / hop))
+
+        ctx.lineCap = 'round'
+        for (let idx = startIdx; idx <= endIdx; idx++) {
+          const gMidi = curve.pitches[idx]
+          if (gMidi === null) continue
+          const t = idx * hop
+          const x = playheadX + (t - currentSec) * pxPerSec
+          const barW = Math.max(4, hop * pxPerSec * 1.15)
+          const y = midiToY(gMidi)
+
+          const isPast = x < playheadX
+          ctx.fillStyle = isPast ? 'rgba(251, 146, 60, 0.35)' : 'rgba(249, 115, 22, 0.85)'
+          ctx.beginPath()
+          ctx.roundRect(x, y - 4 * dpr, barW, 8 * dpr, 4 * dpr)
+          ctx.fill()
+        }
+      } else {
+        // Stylized arcade preview lanes when guide stem isn't loaded yet
+        const step = 0.25
+        const baseIdx = Math.floor(startTime / step)
+        const endIdx = Math.ceil(endTime / step)
+        for (let i = baseIdx; i <= endIdx; i++) {
+          if (Math.abs(i) % 5 === 2) continue
+          const t = i * step
+          const x = playheadX + (t - currentSec) * pxPerSec
+          const pseudoMidi = 60 + Math.sin(i * 0.75) * 6 + Math.cos(i * 0.35) * 3
+          const y = midiToY(pseudoMidi)
+          ctx.fillStyle = 'rgba(249, 115, 22, 0.28)'
+          ctx.beginPath()
+          ctx.roundRect(x, y - 3.5 * dpr, step * pxPerSec * 0.78, 7 * dpr, 3.5 * dpr)
+          ctx.fill()
+        }
+      }
+
+      // 3. Playhead Laser Line
+      const grad = ctx.createLinearGradient(playheadX, 0, playheadX, h)
+      grad.addColorStop(0, 'rgba(56, 189, 248, 0.1)')
+      grad.addColorStop(0.5, 'rgba(56, 189, 248, 0.9)')
+      grad.addColorStop(1, 'rgba(56, 189, 248, 0.1)')
+      ctx.strokeStyle = grad
+      ctx.lineWidth = 2 * dpr
+      ctx.beginPath()
+      ctx.moveTo(playheadX, 0)
+      ctx.lineTo(playheadX, h)
+      ctx.stroke()
+
+      // 4. Live Microphone Analysis & User Pitch Trail
+      let activeUserMidi: number | null = null
+      if (isRecording.value && micAnalyser && micAnalysisCtx) {
+        const frameBuf = new Float32Array(micAnalyser.fftSize)
+        micAnalyser.getFloatTimeDomainData(frameBuf)
+
+        // RMS Meter
+        let sumSq = 0
+        for (let i = 0; i < frameBuf.length; i++) {
+          sumSq += frameBuf[i] * frameBuf[i]
+        }
+        const rms = Math.sqrt(sumSq / frameBuf.length)
+        liveMicLevel.value = Math.min(100, Math.round(rms * 550))
+
+        const freq = detectPitch(frameBuf, micAnalysisCtx.sampleRate, 0.004)
+        if (freq) {
+          activeUserMidi = freqToMidi(freq)
+          liveNoteLabel.value = midiToNoteName(activeUserMidi)
+        } else {
+          liveNoteLabel.value = '--'
+        }
+
+        userPitchTrail.push({ time: currentSec, midi: activeUserMidi })
+        while (userPitchTrail.length > 0 && userPitchTrail[0].time < currentSec - 1.6) {
+          userPitchTrail.shift()
+        }
+
+        // Update combo / judgement every ~120ms
+        const now = performance.now()
+        if (now - lastComboCheckTime > 120) {
+          lastComboCheckTime = now
+          if (activeUserMidi !== null && curve && curve.pitches.length > 0) {
+            const gIdx = Math.round(currentSec / curve.hopSeconds)
+            const gMidi = gIdx >= 0 && gIdx < curve.pitches.length ? curve.pitches[gIdx] : null
+            if (gMidi !== null) {
+              const diff = octaveInvariantDiff(activeUserMidi, gMidi)
+              if (diff <= 1.3) {
+                liveCombo.value++
+                if (liveCombo.value > liveMaxCombo.value) liveMaxCombo.value = liveCombo.value
+                liveJudgement.value = { text: 'PERFECT PITCH!', tone: 'perfect' }
+              } else if (diff <= 2.6) {
+                liveCombo.value++
+                if (liveCombo.value > liveMaxCombo.value) liveMaxCombo.value = liveCombo.value
+                liveJudgement.value = { text: 'GOOD!', tone: 'good' }
+              } else {
+                liveCombo.value = 0
+                liveJudgement.value = { text: 'ADJUST PITCH', tone: 'idle' }
+              }
+            } else {
+              liveJudgement.value = { text: 'VOCALS DETECTED', tone: 'good' }
+            }
+          } else if (activeUserMidi !== null) {
+            liveCombo.value++
+            if (liveCombo.value > liveMaxCombo.value) liveMaxCombo.value = liveCombo.value
+            liveJudgement.value = { text: 'ON MIC', tone: 'good' }
+          } else {
+            liveJudgement.value = { text: 'LISTENING...', tone: 'idle' }
+          }
+        }
+      }
+
+      // Draw user pitch trail & cursor orb
+      if (isRecording.value && userPitchTrail.length > 1) {
+        ctx.strokeStyle = '#38bdf8'
+        ctx.lineWidth = 3 * dpr
+        ctx.lineCap = 'round'
+        ctx.beginPath()
+        let started = false
+        for (const pt of userPitchTrail) {
+          if (pt.midi === null) {
+            started = false
+            continue
+          }
+          const px = playheadX + (pt.time - currentSec) * pxPerSec
+          const py = midiToY(pt.midi)
+          if (!started) {
+            ctx.moveTo(px, py)
+            started = true
+          } else {
+            ctx.lineTo(px, py)
+          }
+        }
+        ctx.stroke()
+
+        if (activeUserMidi !== null) {
+          const orbY = midiToY(activeUserMidi)
+          ctx.fillStyle = '#38bdf8'
+          ctx.shadowColor = '#38bdf8'
+          ctx.shadowBlur = 14 * dpr
+          ctx.beginPath()
+          ctx.arc(playheadX, orbY, 6.5 * dpr, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.shadowBlur = 0
+        }
+      }
+    }
+  }
+  rafId = requestAnimationFrame(drawStageCanvas)
+}
+
+async function runCountdown(): Promise<boolean> {
+  if (!enableCountdown.value) return true
+  countdownAbort = false
+  for (let i = 3; i >= 1; i--) {
+    if (countdownAbort) {
+      countdownValue.value = null
+      return false
+    }
+    countdownValue.value = i
+    await new Promise((r) => setTimeout(r, 650))
+  }
+  countdownValue.value = null
+  return !countdownAbort
+}
+
+async function startRecording(): Promise<void> {
+  if (!canRecord.value) return
+
+  // Cancel if already counting down
+  if (countdownValue.value !== null) {
+    countdownAbort = true
+    countdownValue.value = null
+    return
+  }
+
+  let stream: MediaStream | null = null
+  try {
+    statusRecording.value = 'Initializing mic...'
+    stream = await requestRawMicrophoneStream()
+    activeMicStream = stream
+    audioChunks = []
+
+    if (playBackingWhileRecording.value && audioUrlInstrumental.value) {
+      statusRecording.value = 'Syncing backing track...'
+      activeBacking?.cleanup()
+      activeBacking = await prepareBackingAudio(audioUrlInstrumental.value, backingAudioElem)
+      backingAudioElem = activeBacking.audio
+      if (backingAudioElem.duration && !isNaN(backingAudioElem.duration)) {
+        backingDuration.value = backingAudioElem.duration
+      }
+      backingAudioElem.onended = () => {
+        if (isRecording.value) {
+          stopRecording()
+        }
+      }
+    } else {
+      activeBacking?.cleanup()
+      activeBacking = null
+    }
+
+    const ok = await runCountdown()
+    if (!ok) {
+      stream.getTracks().forEach((t) => t.stop())
+      activeMicStream = null
+      activeBacking?.cleanup()
+      activeBacking = null
+      statusRecording.value = ''
+      return
+    }
+
+    setupMicAnalyser(stream)
+
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : 'audio/mp4'
+
+    const capturedStream = stream
+    mediaRecorder = new MediaRecorder(capturedStream, { mimeType })
+
+    mediaRecorder.ondataavailable = (event) => {
+      if (event.data.size > 0) {
+        audioChunks.push(event.data)
+      }
+    }
+
+    mediaRecorder.onstop = async () => {
+      capturedStream.getTracks().forEach((track) => track.stop())
+      activeMicStream = null
+      cleanupMicAnalyser()
+
+      if (activeBacking) {
+        activeBacking.cleanup()
+        activeBacking = null
+      } else if (backingAudioElem) {
+        backingAudioElem.pause()
+        backingAudioElem.currentTime = 0
+      }
+
+      const audioBlob = new Blob(audioChunks, { type: mimeType })
+      if (audioBlob.size === 0) {
+        statusRecording.value = 'Recording empty'
+        return
+      }
+
+      statusRecording.value = 'Compiling vocal take...'
+      const arrayBuffer = await audioBlob.arrayBuffer()
+      const uint8Array = new Uint8Array(arrayBuffer)
+
+      const result = await window.api.saveRecording(uint8Array)
+      if (result.success && result.audioUrl) {
+        audioUrlRecording.value = result.audioUrl
+        recordingFileName.value = `Live Take (${formatTimer(recordingDuration.value)})`
+        statusRecording.value = `Take captured (${formatTimer(recordingDuration.value)})`
+      } else {
+        audioUrlRecording.value = URL.createObjectURL(audioBlob)
+        recordingFileName.value = `Local Take (${formatTimer(recordingDuration.value)})`
+        statusRecording.value = result.error ? `Saved locally: ${result.error}` : 'Take ready'
+      }
+    }
+
+    if (activeBacking) {
+      await activeBacking.audio
+        .play()
+        .catch((e) => console.warn('Could not auto-play backing track:', e))
+    }
+
+    userPitchTrail.length = 0
+    liveCombo.value = 0
+    liveMaxCombo.value = 0
+    stageStartPerf = performance.now()
+    mediaRecorder.start(250)
+    isRecording.value = true
+    recordingDuration.value = 0
+    statusRecording.value = 'Performing live...'
+    audioUrlRecording.value = ''
+
+    recordingTimer = setInterval(() => {
+      recordingDuration.value++
+    }, 1000)
+  } catch (err: any) {
+    stream?.getTracks().forEach((track) => track.stop())
+    activeMicStream = null
+    cleanupMicAnalyser()
+    activeBacking?.cleanup()
+    activeBacking = null
+    countdownValue.value = null
+    console.error('Microphone error:', err)
+    if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      statusRecording.value = 'Mic permission denied'
+    } else {
+      statusRecording.value = `Error: ${err.message}`
+    }
+  }
+}
+
+function stopRecording(): void {
+  if (countdownValue.value !== null) {
+    countdownAbort = true
+    countdownValue.value = null
+    return
+  }
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    mediaRecorder.stop()
+  }
+  isRecording.value = false
+  if (recordingTimer) {
+    clearInterval(recordingTimer)
+    recordingTimer = null
+  }
+}
+
+function toggleRecording(): void {
+  if (isRecording.value || countdownValue.value !== null) {
+    stopRecording()
+  } else {
+    startRecording()
+  }
+}
+
+async function onTakeFileSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+
+  recordingFileName.value = file.name
+  statusRecording.value = `Loading: ${file.name}...`
+  audioUrlRecording.value = ''
+
+  const result = await window.api.normalizeAudio(file, 'recording')
+  if (result.success && result.audioUrl) {
+    audioUrlRecording.value = result.audioUrl
+    statusRecording.value = `Loaded (${file.name})`
+  } else {
+    statusRecording.value = `Error: ${result.error}`
+  }
+}
+
+onMounted(() => {
+  rafId = requestAnimationFrame(drawStageCanvas)
+})
+
+onUnmounted(() => {
+  countdownAbort = true
+  if (rafId !== null) cancelAnimationFrame(rafId)
+  if (recordingTimer) clearInterval(recordingTimer)
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    mediaRecorder.stop()
+  }
+  activeMicStream?.getTracks().forEach((t) => t.stop())
+  cleanupMicAnalyser()
+  activeBacking?.cleanup()
 })
 </script>
 
@@ -133,7 +692,7 @@ const stageStatusBadge = computed(() => {
       </button>
     </div>
 
-    <!-- Main Arcade Stage Shell -->
+    <!-- Main Arcade Stage Arena -->
     <section class="stage-arena" :class="{ 'is-live': isRecording, 'is-locked': isSingerInputLocked }">
       <div class="arena-top-bar">
         <div class="arena-brand">
@@ -169,40 +728,114 @@ const stageStatusBadge = computed(() => {
         </div>
       </div>
 
-      <!-- Stage Highway Placeholder / Interactive HUD Preview -->
+      <!-- Pitch Highway Canvas & Game HUD -->
       <div class="highway-frame">
         <div class="highway-hud-top">
-          <span class="hud-badge">
-            <PhFire :size="13" weight="fill" />
-            <span>COMBO x0</span>
-          </span>
-          <span class="hud-cue">
+          <div class="hud-group">
+            <span class="hud-badge">
+              <PhFire :size="13" weight="fill" />
+              <span>COMBO x{{ liveCombo }}</span>
+            </span>
+            <span class="hud-badge note-pill">
+              <PhLightning :size="13" weight="fill" />
+              <span>NOTE: {{ liveNoteLabel }}</span>
+            </span>
+          </div>
+
+          <span class="hud-cue" :class="'judge-' + liveJudgement.tone">
             <PhWaveform :size="14" weight="bold" />
-            <span>{{ isRecording ? 'SING ALONG WITH GUIDE MELODY' : 'PITCH HIGHWAY READY' }}</span>
+            <span>{{ liveJudgement.text }}</span>
           </span>
+
           <span class="hud-badge cyan">
             <PhTrophy :size="13" weight="fill" />
-            <span>{{ canScore ? 'READY TO SCORE' : 'AWAITING VOCAL TAKE' }}</span>
+            <span>{{ isExtractingGuideCurve ? 'PARSING MELODY...' : canScore ? 'READY TO SCORE' : 'AWAITING VOCAL TAKE' }}</span>
           </span>
         </div>
 
-        <div class="highway-placeholder">
-          <p v-if="statusRecording" class="stage-status-note">{{ statusRecording }}</p>
-          <p v-else class="stage-status-note">
-            {{ stageMode === 'live' ? 'Press Start Performance below to begin singing.' : 'Choose a pre-recorded vocal take to score.' }}
-          </p>
-          <p v-if="recordingFileName" class="stage-file-note">Loaded take: {{ recordingFileName }}</p>
+        <!-- Canvas Viewport with Countdown Overlay -->
+        <div class="canvas-viewport">
+          <canvas ref="stageCanvas" class="pitch-canvas"></canvas>
+
+          <!-- Countdown Overlay -->
+          <div v-if="countdownValue !== null" class="countdown-overlay">
+            <div class="countdown-num">{{ countdownValue }}</div>
+            <div class="countdown-sub">GET READY TO SING</div>
+          </div>
         </div>
 
-        <div class="arena-controls-placeholder">
-          <label class="stage-toggle">
-            <input v-model="playBackingWhileRecording" type="checkbox" :disabled="isRecording" />
-            <span>Play instrumental backing</span>
+        <!-- Lyric / Stage Cue Strip (Draft Mock-up) -->
+        <div class="lyric-cue-strip">
+          <span class="cue-tag">STAGE CUE</span>
+          <span class="cue-text">{{ mockLyricCue }}</span>
+          <div class="mic-meter-wrap" title="Live Mic Input Energy">
+            <span class="meter-label">MIC</span>
+            <div class="meter-track">
+              <div class="meter-fill" :style="{ width: liveMicLevel + '%' }"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Song Progress Bar -->
+        <div class="stage-timeline">
+          <span class="time-text">{{ formatTimer(recordingDuration) }}</span>
+          <div class="timeline-track">
+            <div class="timeline-fill" :style="{ width: stageProgressPercent + '%' }"></div>
+          </div>
+          <span class="time-text">{{ backingDuration ? formatTimer(backingDuration) : '--:--' }}</span>
+        </div>
+
+        <!-- Live Controls vs Upload Controls -->
+        <div v-if="stageMode === 'live'" class="arena-controls">
+          <button
+            class="btn-perform"
+            :class="{ 'is-recording': isRecording || countdownValue !== null }"
+            :disabled="!canRecord"
+            @click="toggleRecording"
+          >
+            <PhStop v-if="isRecording || countdownValue !== null" :size="16" weight="fill" />
+            <PhPlay v-else :size="16" weight="fill" />
+            <span>
+              {{
+                countdownValue !== null
+                  ? 'Cancel Countdown'
+                  : isRecording
+                    ? `Finish Take (${formatTimer(recordingDuration)})`
+                    : audioUrlRecording
+                      ? 'Record New Take'
+                      : 'Start Performance'
+              }}
+            </span>
+          </button>
+
+          <div class="toggle-group">
+            <label v-if="audioUrlInstrumental" class="stage-toggle">
+              <input v-model="playBackingWhileRecording" type="checkbox" :disabled="isRecording" />
+              <span>Play instrumental backing</span>
+            </label>
+            <label class="stage-toggle">
+              <input v-model="enableCountdown" type="checkbox" :disabled="isRecording" />
+              <span>3-2-1 countdown</span>
+            </label>
+          </div>
+
+          <span v-if="statusRecording" class="status-readout">{{ statusRecording }}</span>
+        </div>
+
+        <!-- Upload Take Mode -->
+        <div v-else class="upload-controls">
+          <label class="upload-drop-label" :class="{ disabled: isSingerInputLocked }">
+            <PhUploadSimple :size="18" weight="bold" />
+            <span>{{ recordingFileName ? `Selected: ${recordingFileName}` : 'Choose vocal audio file to test scoring...' }}</span>
+            <input
+              type="file"
+              accept="audio/*"
+              class="hidden-file-input"
+              :disabled="isSingerInputLocked"
+              @change="onTakeFileSelected"
+            />
           </label>
-          <label class="stage-toggle">
-            <input v-model="enableCountdown" type="checkbox" :disabled="isRecording" />
-            <span>3-2-1 stage countdown</span>
-          </label>
+          <span v-if="statusRecording" class="status-readout">{{ statusRecording }}</span>
         </div>
       </div>
     </section>
@@ -214,7 +847,7 @@ const stageStatusBadge = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 18px;
-  padding-bottom: 24px;
+  padding-bottom: 28px;
 }
 
 /* Header */
@@ -362,6 +995,7 @@ const stageStatusBadge = computed(() => {
 .stage-status-pill.tone-live .status-dot {
   background: #ef4444;
   box-shadow: 0 0 10px #ef4444;
+  animation: stage-pulse 1s infinite;
 }
 
 /* Setup Callout */
@@ -444,7 +1078,7 @@ const stageStatusBadge = computed(() => {
 }
 
 .stage-arena.is-locked {
-  opacity: 0.78;
+  opacity: 0.8;
 }
 
 .arena-top-bar {
@@ -519,8 +1153,9 @@ const stageStatusBadge = computed(() => {
   cursor: not-allowed;
 }
 
+/* Pitch Highway Frame */
 .highway-frame {
-  background: #0a0b10;
+  background: #090a0f;
   border: 1px solid #222638;
   border-radius: 12px;
   padding: 14px;
@@ -537,6 +1172,12 @@ const stageStatusBadge = computed(() => {
   flex-wrap: wrap;
 }
 
+.hud-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .hud-badge {
   display: inline-flex;
   align-items: center;
@@ -551,6 +1192,12 @@ const stageStatusBadge = computed(() => {
   border: 1px solid rgba(234, 88, 12, 0.35);
 }
 
+.hud-badge.note-pill {
+  background: rgba(168, 85, 247, 0.14);
+  color: #d8b4fe;
+  border-color: rgba(168, 85, 247, 0.35);
+}
+
 .hud-badge.cyan {
   background: rgba(6, 182, 212, 0.12);
   color: #38bdf8;
@@ -562,46 +1209,199 @@ const stageStatusBadge = computed(() => {
   align-items: center;
   gap: 6px;
   font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  color: #e2e8f0;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #cbd5e1;
 }
 
-.highway-placeholder {
-  min-height: 140px;
+.hud-cue.judge-perfect {
+  color: #34d399;
+  text-shadow: 0 0 10px rgba(52, 211, 153, 0.45);
+}
+
+.hud-cue.judge-good {
+  color: #38bdf8;
+}
+
+/* Canvas Viewport */
+.canvas-viewport {
+  position: relative;
+  width: 100%;
+  height: 185px;
+  border-radius: 10px;
+  overflow: hidden;
+  background:
+    linear-gradient(180deg, rgba(16, 19, 30, 0.9) 0%, rgba(10, 12, 18, 0.98) 100%);
+  border: 1px solid #1e2336;
+}
+
+.pitch-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.countdown-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(9, 10, 15, 0.8);
+  backdrop-filter: blur(4px);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  border-radius: 8px;
-  background: repeating-linear-gradient(
-    0deg,
-    rgba(255, 255, 255, 0.02) 0px,
-    rgba(255, 255, 255, 0.02) 1px,
-    transparent 1px,
-    transparent 24px
-  );
-  border: 1px dashed #24293d;
-  padding: 18px;
-  text-align: center;
+  gap: 6px;
 }
 
-.stage-status-note {
-  margin: 0;
-  font-size: 13px;
-  color: #94a3b8;
+.countdown-num {
+  font-size: 56px;
+  font-weight: 900;
+  line-height: 1;
+  background: linear-gradient(135deg, #fbbf24, #ea580c);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
-.stage-file-note {
-  margin: 6px 0 0 0;
-  font-size: 12px;
-  color: #38bdf8;
+.countdown-sub {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #e2e8f0;
 }
 
-.arena-controls-placeholder {
+/* Lyric Cue Strip & Mic Meter */
+.lyric-cue-strip {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 12px;
+  background: #10121b;
+  border: 1px solid #1e2233;
+  border-radius: 8px;
+  padding: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.cue-tag {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #fb923c;
+  background: rgba(234, 88, 12, 0.15);
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+
+.cue-text {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  color: #e2e8f0;
+  letter-spacing: 0.02em;
+}
+
+.mic-meter-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.meter-label {
+  font-size: 10px;
+  font-weight: 700;
+  color: #64748b;
+}
+
+.meter-track {
+  width: 90px;
+  height: 7px;
+  border-radius: 999px;
+  background: #1b1f2e;
+  overflow: hidden;
+}
+
+.meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #10b981, #fbbf24, #ef4444);
+  transition: width 0.08s linear;
+}
+
+/* Stage Timeline */
+.stage-timeline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.time-text {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: #94a3b8;
+  min-width: 36px;
+}
+
+.timeline-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: #1a1d2b;
+  overflow: hidden;
+}
+
+.timeline-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #ea580c, #38bdf8);
+  transition: width 0.25s linear;
+}
+
+/* Arena Controls */
+.arena-controls {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.btn-perform {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 20px;
+  border-radius: 10px;
+  border: none;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, #ea580c, #f97316);
+  box-shadow: 0 4px 16px rgba(234, 88, 12, 0.35);
+  transition: all 0.15s ease;
+}
+
+.btn-perform:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.btn-perform.is-recording {
+  background: linear-gradient(135deg, #dc2626, #ef4444);
+  box-shadow: 0 4px 18px rgba(239, 68, 68, 0.45);
+}
+
+.btn-perform:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+.toggle-group {
+  display: flex;
+  align-items: center;
+  gap: 16px;
   flex-wrap: wrap;
 }
 
@@ -617,5 +1417,59 @@ const stageStatusBadge = computed(() => {
 .stage-toggle input {
   accent-color: #ea580c;
   cursor: pointer;
+}
+
+.status-readout {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: #38bdf8;
+}
+
+/* Upload Mode */
+.upload-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.upload-drop-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  border: 1px dashed #334155;
+  background: #10121b;
+  color: #e2e8f0;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.upload-drop-label:hover:not(.disabled) {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.upload-drop-label.disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.hidden-file-input {
+  display: none;
+}
+
+@keyframes stage-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
 }
 </style>
